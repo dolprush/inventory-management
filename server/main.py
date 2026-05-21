@@ -2,7 +2,15 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
+from datetime import datetime, timedelta
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
+
+# In-memory store for submitted restocking orders; cleared on server restart
+restocking_orders_store: list = []
+
+# In-memory store for tasks; cleared on server restart
+tasks_store: list = []
+tasks_id_counter: int = 0
 
 app = FastAPI(title="Factory Inventory Management System")
 
@@ -303,6 +311,138 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+class RestockingRecommendation(BaseModel):
+    sku: str
+    name: str
+    category: str
+    warehouse: str
+    current_stock: int
+    reorder_point: int
+    quantity_to_order: int
+    unit_cost: float
+    total_cost: float
+    urgency_score: int
+
+class RestockingOrderItemRequest(BaseModel):
+    sku: str
+    name: str
+    category: str
+    quantity: int
+    unit_cost: float
+    total_cost: float
+
+class PlaceRestockingOrderRequest(BaseModel):
+    items: List[RestockingOrderItemRequest]
+
+
+@app.get("/api/restocking/recommendations", response_model=List[RestockingRecommendation])
+def get_restocking_recommendations():
+    """Return inventory items below reorder point, sorted by urgency (largest shortfall first)."""
+    needs_restock = []
+    for item in inventory_items:
+        if item["quantity_on_hand"] < item["reorder_point"]:
+            # How many units below the trigger level
+            urgency = item["reorder_point"] - item["quantity_on_hand"]
+            # Order up to 2× reorder_point to build safety stock after restocking
+            quantity_to_order = item["reorder_point"] * 2 - item["quantity_on_hand"]
+            needs_restock.append({
+                "sku": item["sku"],
+                "name": item["name"],
+                "category": item["category"],
+                "warehouse": item["warehouse"],
+                "current_stock": item["quantity_on_hand"],
+                "reorder_point": item["reorder_point"],
+                "quantity_to_order": quantity_to_order,
+                "unit_cost": item["unit_cost"],
+                "total_cost": round(quantity_to_order * item["unit_cost"], 2),
+                "urgency_score": urgency,
+            })
+    needs_restock.sort(key=lambda x: x["urgency_score"], reverse=True)
+    return needs_restock
+
+
+@app.get("/api/restocking/orders")
+def get_restocking_orders():
+    """Return all submitted restocking orders."""
+    return restocking_orders_store
+
+
+@app.post("/api/restocking/orders")
+def place_restocking_order(request: PlaceRestockingOrderRequest):
+    """Submit a restocking order with a fixed 7-day delivery lead time."""
+    if not request.items:
+        raise HTTPException(status_code=400, detail="Order must contain at least one item")
+
+    now = datetime.now()
+    order_number = f"RST-{now.strftime('%Y%m%d')}-{len(restocking_orders_store) + 1:04d}"
+
+    order = {
+        "id": f"rst-{len(restocking_orders_store) + 1:04d}",
+        "order_number": order_number,
+        "status": "Submitted",
+        "order_date": now.isoformat(),
+        "expected_delivery": (now + timedelta(days=7)).isoformat(),
+        "items": [item.dict() for item in request.items],
+        "total_value": round(sum(item.total_cost for item in request.items), 2),
+        "lead_time_days": 7,
+    }
+    restocking_orders_store.append(order)
+    return order
+
+
+class Task(BaseModel):
+    id: str
+    title: str
+    priority: str
+    dueDate: str
+    status: str
+
+class CreateTaskRequest(BaseModel):
+    title: str
+    priority: str = 'medium'
+    dueDate: str
+
+@app.get("/api/tasks", response_model=List[Task])
+def get_tasks():
+    """Get all tasks"""
+    return tasks_store
+
+@app.post("/api/tasks", response_model=Task, status_code=201)
+def create_task(request: CreateTaskRequest):
+    """Create a new task"""
+    global tasks_id_counter
+    tasks_id_counter += 1
+    task = {
+        "id": f"task-{tasks_id_counter}",
+        "title": request.title,
+        "priority": request.priority,
+        "dueDate": request.dueDate,
+        "status": "pending"
+    }
+    tasks_store.append(task)
+    return task
+
+@app.delete("/api/tasks/{task_id}")
+def delete_task(task_id: str):
+    """Delete a task by ID"""
+    global tasks_store
+    task = next((t for t in tasks_store if t["id"] == task_id), None)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    tasks_store = [t for t in tasks_store if t["id"] != task_id]
+    return {"message": "Task deleted"}
+
+@app.patch("/api/tasks/{task_id}", response_model=Task)
+def toggle_task(task_id: str):
+    """Toggle a task's status between pending and completed"""
+    task = next((t for t in tasks_store if t["id"] == task_id), None)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    # Toggle between pending and completed
+    task["status"] = "completed" if task["status"] == "pending" else "pending"
+    return task
+
 
 if __name__ == "__main__":
     import uvicorn
